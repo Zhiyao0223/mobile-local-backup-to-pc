@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Wireless Media Backup</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="container">
+      <div class="header">
+        <h1>📲 Local Backup</h1>
+        <p>Direct device-to-PC sync via Wi-Fi</p>
+      </div>
+
+      <div class="upload-zone">
+        <span class="upload-icon">📁</span>
+        <span class="upload-title">Tap to select backup target</span>
+        <p class="upload-subtitle">Choose files, photos, or an entire folder</p>
+
+        <!-- Accessible Form Label Structure -->
+        <label for="fileInput" class="sr-only"
+          >Choose media folders or files to back up</label
+        >
+
+        <input
+          type="file"
+          id="fileInput"
+          multiple
+          webkitdirectory
+          directory
+          title="Select Folder"
+          placeholder="No folder selected"
+        />
+        <div class="file-count" id="fileCount">0 files selected</div>
+      </div>
+
+      <button type="submit" class="btn" id="syncBtn" onclick="startBackup()">
+        Start Incremental Sync
+      </button>
+
+      <div class="progress-wrapper" id="progressWrapper">
+        <div class="progress-meta">
+          <span id="progressPercent">0% Completed</span>
+          <span id="progressNumbers">0 / 0</span>
+        </div>
+        <div class="progress-bar">
+          <div class="progress-fill" id="progressFill"></div>
+        </div>
+      </div>
+
+      <div class="status-card" id="statusCard">
+        <div class="status-text" id="statusText">Ready to scan...</div>
+      </div>
+
+      <div class="wakelock-banner" id="wakeLockStatus">
+        ☕ Screen sleep protection is inactive.
+      </div>
+    </div>
+
+    <script>
+      let wakeLock = null;
+
+      const fileInput = document.getElementById("fileInput");
+      const fileCount = document.getElementById("fileCount");
+      const syncBtn = document.getElementById("syncBtn");
+      const statusCard = document.getElementById("statusCard");
+      const statusText = document.getElementById("statusText");
+      const progressWrapper = document.getElementById("progressWrapper");
+      const progressFill = document.getElementById("progressFill");
+      const progressPercent = document.getElementById("progressPercent");
+      const progressNumbers = document.getElementById("progressNumbers");
+      const wakeLockStatus = document.getElementById("wakeLockStatus");
+
+      fileInput.addEventListener("change", () => {
+        const count = fileInput.files.length;
+        if (count > 0) {
+          fileCount.innerText = `🔥 ${count} files ready to scan`;
+          fileCount.style.display = "block";
+        } else {
+          fileCount.style.display = "none";
+        }
+      });
+
+      async function requestWakeLock() {
+        try {
+          if ("wakeLock" in navigator) {
+            wakeLock = await navigator.wakeLock.request("screen");
+            wakeLockStatus.innerHTML =
+              "🛡️ Screen wake lock active. Keep this tab open.";
+          }
+        } catch (err) {
+          console.warn(`WakeLock failed: ${err.message}`);
+        }
+      }
+
+      function releaseWakeLock() {
+        if (wakeLock !== null) {
+          wakeLock.release();
+          wakeLock = null;
+          wakeLockStatus.innerHTML = "☕ Screen sleep protection turned off.";
+        }
+      }
+
+      function getFileRelativeDirectory(fileObj) {
+        if (fileObj.webkitRelativePath) {
+          const parts = fileObj.webkitRelativePath.split("/");
+          parts.pop();
+          return parts.join("/");
+        }
+        return "";
+      }
+
+      async function startBackup() {
+        if (!fileInput.files.length) {
+          showStatus("Please pick a directory or select files first.", "error");
+          return;
+        }
+
+        syncBtn.disabled = true;
+        showStatus(
+          "Scanning directories and building structure maps...",
+          "info",
+        );
+        await requestWakeLock();
+
+        const now = new Date();
+        const timestampFolder = `Upload_${now.getFullYear()}${(now.getMonth() + 1).toString().padStart(2, "0")}${now.getDate().toString().padStart(2, "0")}_${now.getHours().toString().padStart(2, "0")}${now.getMinutes().toString().padStart(2, "0")}`;
+
+        // --- OPTIMIZATION: BUILD A DIRECT LOOKUP MAP ---
+        // Instead of using .find() over and over, we create a single indexed dictionary layout
+        const fileLookupMap = new Map();
+        const fileList = [];
+
+        // Loop through the native file list exactly ONCE to build our index metadata
+        const totalFilesSelected = fileInput.files.length;
+        for (let i = 0; i < totalFilesSelected; i++) {
+          const f = fileInput.files[i];
+          let detectedPath = getFileRelativeDirectory(f);
+          if (!detectedPath) detectedPath = timestampFolder;
+
+          const uniqueKey = `${detectedPath}/${f.name}_${f.size}`;
+
+          // Store reference to the actual raw file handle
+          fileLookupMap.set(uniqueKey, f);
+
+          // Push small object to send to the server handshake
+          fileList.push({
+            name: f.name,
+            size: f.size,
+            relativePath: detectedPath,
+          });
+        }
+
+        try {
+          // Handshake with the server
+          const checkResponse = await fetch("/api/check-files", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ files: fileList }),
+          });
+
+          const { missingFiles } = await checkResponse.json();
+
+          if (!missingFiles || missingFiles.length === 0) {
+            showStatus(
+              "🎉 Your PC is fully up-to-date!\n0 new items to transfer.",
+              "success",
+            );
+            resetProgress();
+            releaseWakeLock();
+            syncBtn.disabled = false;
+            return;
+          }
+
+          progressWrapper.style.display = "block";
+          let uploadedCount = 0;
+          const totalToUpload = missingFiles.length;
+
+          const CONCURRENCY_LIMIT = 4;
+          const queue = [...missingFiles];
+
+          async function worker() {
+            while (queue.length > 0) {
+              const target = queue.shift();
+              if (!target) continue;
+
+              // Instant dictionary lookup (0ms instead of grinding loops)
+              const lookupKey = `${target.relativePath || ""}/${target.name}_${target.size}`;
+              const actualFile = fileLookupMap.get(lookupKey);
+
+              if (actualFile) {
+                const formData = new FormData();
+                formData.append(
+                  "folderPath",
+                  target.relativePath || timestampFolder,
+                );
+                formData.append("file", actualFile);
+
+                try {
+                  await fetch("/api/upload", {
+                    method: "POST",
+                    body: formData,
+                  });
+
+                  uploadedCount++;
+
+                  const percent = Math.round(
+                    (uploadedCount / totalToUpload) * 100,
+                  );
+                  progressFill.style.width = `${percent}%`;
+                  progressPercent.innerText = `${percent}% Completed`;
+                  progressNumbers.innerText = `${uploadedCount} / ${totalToUpload}`;
+                  showStatus(
+                    `⚡ Uploading batch updates... (${uploadedCount}/${totalToUpload})`,
+                    "info",
+                  );
+                } catch (err) {
+                  console.error(`Failed uploading ${actualFile.name}`, err);
+                }
+              }
+            }
+          }
+
+          const workers = Array(CONCURRENCY_LIMIT).fill(null).map(worker);
+          await Promise.all(workers);
+
+          showStatus(
+            `✅ Sync Complete!\nYour folder hierarchy has been accurately preserved on your PC.`,
+            "success",
+          );
+        } catch (error) {
+          console.error(error);
+          showStatus(
+            "❌ Local server link broken. Check your local Wi-Fi router settings.",
+            "error",
+          );
+        } finally {
+          syncBtn.disabled = false;
+          releaseWakeLock();
+        }
+      }
+
+      function showStatus(text, type) {
+        statusCard.style.display = "block";
+        statusText.innerText = text;
+        statusCard.className = "status-card";
+
+        if (type === "success") {
+          statusCard.style.backgroundColor = "#e8f9ee";
+          statusText.style.color = "var(--success)";
+        } else if (type === "error") {
+          statusCard.style.backgroundColor = "#ffebeb";
+          statusText.style.color = "var(--error)";
+        } else {
+          statusCard.style.backgroundColor = "#f5f5f7";
+          statusText.style.color = "var(--text)";
+        }
+      }
+
+      function resetProgress() {
+        progressWrapper.style.display = "none";
+        progressFill.style.width = "0%";
+      }
+    </script>
+  </body>
+</html>
